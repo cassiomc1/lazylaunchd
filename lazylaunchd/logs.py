@@ -39,12 +39,11 @@ def tail_file(path: Path, max_lines: int = 200, chunk_size: int = 8192) -> tuple
     """Read the last `max_lines` lines from `path` in bounded memory."""
     if max_lines <= 0:
         return [], None
-    if not path.exists():
-        return [], f"File does not exist: {path}"
-    if path.is_dir():
-        return [], f"Path is a directory, not a log file: {path}"
-
     try:
+        if not path.exists():
+            return [], f"File does not exist: {path}"
+        if path.is_dir():
+            return [], f"Path is a directory, not a log file: {path}"
         file_size = path.stat().st_size
     except OSError as exc:
         return [], str(exc)

@@ -136,8 +136,12 @@ def _diagnose_plist_file(
                     "macOS convention expects '<Label>.plist'."
                 ),
                 fix_hint=(
-                    f"mv {shlex.quote(str(plist_path))} "
-                    f"{shlex.quote(str(plist_path.with_name(label_val.strip() + '.plist')))}"
+                    "Choose a Label without '/' before matching the plist filename."
+                    if "/" in label_val
+                    else (
+                        f"mv {shlex.quote(str(plist_path))} "
+                        f"{shlex.quote(str(plist_path.with_name(label_val.strip() + '.plist')))}"
+                    )
                 ),
             )
         )
