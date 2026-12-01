@@ -138,11 +138,11 @@ def parse_launchctl_print(output: str) -> dict[str, Any]:
             i += 1
             if raw == "}":
                 depth -= 1
-                break
+                continue
             if raw.endswith("{"):
                 depth += 1
                 continue
-            if not raw:
+            if not raw or depth != 1:
                 continue
             if "=>" in raw:
                 k, _, v = raw.partition("=>")

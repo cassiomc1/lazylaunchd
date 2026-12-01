@@ -344,14 +344,10 @@ def save_plist_content(
     if not valid:
         return ActionResult(ok=False, message=msg)
 
-    existing_mode: int | None = None
-    if path.exists():
-        try:
-            existing_mode = path.stat().st_mode & 0o777
-        except OSError:
-            existing_mode = None
-
     try:
+        if path.is_symlink():
+            path = path.resolve(strict=True)
+        existing_mode = path.stat().st_mode & 0o777 if path.exists() else None
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{path.name}.",
@@ -376,7 +372,7 @@ def save_plist_content(
             requires_sudo=True,
             message=f"Permission denied writing {path}. System plists require root privileges.",
         )
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         return ActionResult(ok=False, message=f"Failed to save {path}: {exc}")
 
     return ActionResult(
@@ -400,15 +396,16 @@ def generate_agent_plist(
 ) -> str:
     """Generate a clean, well-formed LaunchAgent XML plist."""
     clean_label = label.strip()
-    clean_args = [arg for arg in program_args if arg]
     if not clean_label:
         raise ValueError("Service label cannot be empty.")
-    if not clean_args:
+    if not program_args:
         raise ValueError("Program arguments cannot be empty.")
+    if not program_args[0]:
+        raise ValueError("Executable cannot be empty.")
 
     data: dict[str, Any] = {
         "Label": clean_label,
-        "ProgramArguments": clean_args,
+        "ProgramArguments": program_args,
     }
     if working_directory:
         data["WorkingDirectory"] = working_directory

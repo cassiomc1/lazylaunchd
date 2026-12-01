@@ -147,6 +147,40 @@ gui/501/com.prtg.monitor = {
     assert parsed["environment"]["XPC_SERVICE_NAME"] == "com.prtg.monitor"
 
 
+def test_parse_launchctl_print_keeps_nested_metadata_out_of_runtime_state() -> None:
+    sample = """
+gui/501/com.test.worker = {
+    state = running
+    runs = 3
+    event triggers = {
+        com.test.timer = {
+            stream = com.apple.launchd.timer
+            descriptor = {
+                interval = 60
+            }
+            state = inactive
+            runs = 0
+            last exit code = 78
+        }
+    }
+    pid = 1234
+    last exit code = 0
+    arguments = {
+        /bin/sh
+        /tmp/worker.sh
+    }
+}
+"""
+    parsed = parse_launchctl_print(sample)
+    assert parsed["state"] == "running"
+    assert parsed["runs"] == 3
+    assert parsed["pid"] == 1234
+    assert parsed["last exit code"] == 0
+    assert parsed["arguments"] == ["/bin/sh", "/tmp/worker.sh"]
+    assert "interval" not in parsed
+    assert "stream" not in parsed
+
+
 def test_explain_exit_status() -> None:
     assert explain_exit_status(None) == "-"
     assert explain_exit_status(0) == "0 (OK)"
@@ -288,6 +322,25 @@ def test_diagnostics_detects_missing_label_and_filename_mismatch(tmp_path: Path)
     )
     codes2 = {d.code for d in diagnose_service(svc2, current_uid=os.getuid())}
     assert "LABEL_FILENAME_MISMATCH" in codes2
+
+
+@pytest.mark.parametrize("label", ["com.test/worker", "/com.test.worker"])
+def test_discovery_handles_labels_that_cannot_be_filenames(tmp_path: Path, label: str) -> None:
+    exe = _make_executable(tmp_path / "worker.sh")
+    _write_plist(
+        tmp_path / "com.test.worker.plist",
+        {"Label": label, "ProgramArguments": [str(exe)], "RunAtLoad": True},
+    )
+    services = discover_services(
+        plist_dirs=[(tmp_path, ServiceScope.USER_AGENT)],
+        launchctl_list_output="",
+    )
+    assert len(services) == 1
+    assert services[0].label == label
+    mismatch = next(d for d in services[0].diagnostics if d.code == "LABEL_FILENAME_MISMATCH")
+    assert mismatch.severity == Severity.WARNING
+    assert mismatch.fix_hint is not None
+    assert "mv " not in mismatch.fix_hint
 
 
 def test_diagnostics_detects_permissions_and_wrong_owner(tmp_path: Path) -> None:
@@ -636,6 +689,40 @@ def test_tail_file_and_read_service_logs(tmp_path: Path) -> None:
     assert bundle.stderr_lines == bundle.stdout_lines
 
 
+@pytest.mark.parametrize("probe", ["exists", "is_dir", "stat"])
+def test_log_metadata_permission_errors_are_reported(tmp_path: Path, probe: str) -> None:
+    log_path = tmp_path / "worker.log"
+    log_path.write_text("worker ready\n", encoding="utf-8")
+    svc = ServiceInfo(
+        label="com.test.logs",
+        scope=ServiceScope.USER_AGENT,
+        domain_target="gui/501",
+        plist_data={"StandardOutPath": str(log_path), "StandardErrorPath": str(log_path)},
+    )
+    with patch.object(Path, probe, side_effect=PermissionError("Permission denied")):
+        lines, error = tail_file(log_path)
+        assert lines == []
+        assert error is not None and "Permission denied" in error
+        bundle = read_service_logs(svc)
+    assert bundle.stdout_lines == []
+    assert bundle.stderr_lines == []
+    assert bundle.stdout_error == error
+    assert bundle.stderr_error == error
+
+
+def test_tail_file_missing_directory_and_empty_logs(tmp_path: Path) -> None:
+    lines, error = tail_file(tmp_path / "missing.log")
+    assert lines == []
+    assert error is not None and "File does not exist" in error
+    lines, error = tail_file(tmp_path)
+    assert lines == []
+    assert error is not None and "directory" in error
+    empty = tmp_path / "empty.log"
+    empty.touch()
+    assert tail_file(empty) == ([], None)
+    assert tail_file(tmp_path / "missing.log", max_lines=0) == ([], None)
+
+
 # ---------------------------------------------------------------------------
 # Actions & Plist Validation
 # ---------------------------------------------------------------------------
@@ -706,6 +793,45 @@ def test_validate_save_and_generate_plist(tmp_path: Path) -> None:
 
     bad_res = save_plist_content(out_path, "<plist><broken>", use_plutil=False)
     assert not bad_res.ok
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_save_plist_preserves_symlink_and_target_mode(tmp_path: Path, relative: bool) -> None:
+    target = _write_plist(tmp_path / "target.plist", {"Label": "com.test.before"})
+    target.chmod(0o640)
+    link = tmp_path / "agent.plist"
+    link.symlink_to(target.name if relative else target)
+    xml_text = plistlib.dumps({"Label": "com.test.after"}).decode("utf-8")
+    result = save_plist_content(link, xml_text, use_plutil=False)
+    assert result.ok, result.message
+    assert link.is_symlink()
+    assert plistlib.loads(target.read_bytes())["Label"] == "com.test.after"
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize("loop", [True, False])
+def test_save_plist_does_not_replace_unresolvable_symlink(tmp_path: Path, loop: bool) -> None:
+    link = tmp_path / "agent.plist"
+    link.symlink_to(link.name if loop else "missing.plist")
+    xml_text = plistlib.dumps({"Label": "com.test.agent"}).decode("utf-8")
+    result = save_plist_content(link, xml_text, use_plutil=False)
+    assert not result.ok
+    assert link.is_symlink()
+    assert not (tmp_path / "missing.plist").exists()
+
+
+def test_generate_agent_plist_preserves_empty_positional_arguments() -> None:
+    args = ["/bin/sh", "-c", 'printf "%s" "$1"', "", "sentinel"]
+    xml_text = generate_agent_plist(label="com.test.args", program_args=args)
+    parsed = plistlib.loads(xml_text.encode("utf-8"))
+    assert parsed["ProgramArguments"] == args
+
+
+@pytest.mark.parametrize("args", [[], [""], ["", "/bin/sh"]])
+def test_generate_agent_plist_rejects_empty_executable(args: list[str]) -> None:
+    with pytest.raises(ValueError):
+        generate_agent_plist(label="com.test.args", program_args=args)
 
 
 # ---------------------------------------------------------------------------
